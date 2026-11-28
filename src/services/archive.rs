@@ -388,8 +388,11 @@ impl Catalog {
 #[cfg(test)]
 pub mod tests {
     use super::*;
-    use std::io::Write;
-    use zip::{write::SimpleFileOptions, CompressionMethod};
+    use std::io::{Cursor, Write};
+    use zip::{
+        write::{FullFileOptions, SimpleFileOptions},
+        CompressionMethod, ExtraField,
+    };
 
     pub fn make_zip(path: &Path, entries: &[(&str, &[u8])]) {
         let mut w = ZipWriter::new(File::create(path).unwrap());
@@ -416,6 +419,80 @@ pub mod tests {
     }
 
     const MAX: u64 = 1 << 20;
+
+    #[test]
+    fn fb2_download_renames_deflated_entry_with_extended_timestamp() {
+        const SOURCE_NAME: &str = "авторы/книга.fb2";
+        const OTHER_NAME: &str = "another-book.fb2";
+        const MTIME: u32 = 1_700_000_001;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("library.zip");
+        let book = "<FictionBook>Глава</FictionBook>\n".repeat(64);
+
+        let mut options =
+            FullFileOptions::default().compression_method(CompressionMethod::Deflated);
+        // The 0x5455 payload is a flag byte (mtime present), then Unix time in LE.
+        let mut timestamp = [1; 5];
+        timestamp[1..].copy_from_slice(&MTIME.to_le_bytes());
+        options.add_extra_field(0x5455, timestamp, false).unwrap();
+        let mut writer = ZipWriter::new(File::create(&path).unwrap());
+        writer.start_file(SOURCE_NAME, options).unwrap();
+        writer.write_all(book.as_bytes()).unwrap();
+        writer
+            .start_file(OTHER_NAME, SimpleFileOptions::default())
+            .unwrap();
+        writer.write_all(b"not the requested book").unwrap();
+        writer.finish().unwrap();
+
+        let mut source = ZipArchive::new(File::open(&path).unwrap()).unwrap();
+        let mut source_entry = source.by_name(SOURCE_NAME).unwrap();
+        assert_eq!(source_entry.compression(), CompressionMethod::Deflated);
+        assert!(source_entry.extra_data_fields().any(|field| matches!(
+            field,
+            ExtraField::ExtendedTimestamp(ts) if ts.mod_time() == Some(MTIME)
+        )));
+        let (crc, size) = (source_entry.crc32(), source_entry.size());
+        let mut source_bytes = Vec::new();
+        source_entry.read_to_end(&mut source_bytes).unwrap();
+        assert_eq!(source_bytes, book.as_bytes());
+
+        let hit = Hit {
+            archive: path.clone(),
+            file: "авторы/книга".into(),
+            entry: SOURCE_NAME.into(),
+            ext: "fb2".into(),
+        };
+        let mut output = extract(
+            &path,
+            42,
+            Some(&hit),
+            Some("fb2"),
+            MAX,
+            &AtomicBool::new(false),
+        )
+        .unwrap()
+        .unwrap();
+        assert!(output.zipped);
+        assert_eq!(output.ext, "fb2");
+        let mut raw = Vec::new();
+        output.file.read_to_end(&mut raw).unwrap();
+        assert_eq!(output.len, raw.len() as u64);
+        for name in [SOURCE_NAME, OTHER_NAME] {
+            assert!(!raw
+                .windows(name.len())
+                .any(|window| window == name.as_bytes()));
+        }
+
+        let mut served = ZipArchive::new(Cursor::new(raw)).unwrap();
+        assert_eq!(served.len(), 1);
+        let mut entry = served.by_index(0).unwrap();
+        assert_eq!(entry.name().unwrap(), "42.fb2");
+        assert_eq!(entry.compression(), CompressionMethod::Deflated);
+        assert_eq!((entry.crc32(), entry.size()), (crc, size));
+        let mut served_bytes = Vec::new();
+        entry.read_to_end(&mut served_bytes).unwrap();
+        assert_eq!(served_bytes, source_bytes);
+    }
 
     #[test]
     fn cancelled_copy_stops_between_chunks() {
