@@ -15,6 +15,8 @@ use tracing::error;
 
 use crate::services::archive::{ArchiveError, Catalog};
 
+const SLOT_WAIT_TIMEOUT: Duration = Duration::from_secs(1);
+
 #[derive(Clone)]
 pub struct AppState {
     pub index: Arc<Catalog>,
@@ -56,6 +58,8 @@ pub enum ApiError {
     Internal(String),
     #[error("timeout")]
     Timeout,
+    #[error("all download slots are busy")]
+    Busy,
     #[error("unauthorized")]
     Unauthorized,
     #[error(transparent)]
@@ -69,6 +73,7 @@ impl IntoResponse for ApiError {
             ApiError::BadId => StatusCode::BAD_REQUEST,
             ApiError::Unauthorized => StatusCode::UNAUTHORIZED,
             ApiError::Timeout => StatusCode::GATEWAY_TIMEOUT,
+            ApiError::Busy => StatusCode::SERVICE_UNAVAILABLE,
             ApiError::Internal(msg) => {
                 error!("Internal error: {msg}");
                 StatusCode::INTERNAL_SERVER_ERROR
@@ -78,12 +83,18 @@ impl IntoResponse for ApiError {
                 StatusCode::INTERNAL_SERVER_ERROR
             }
         };
-        (
+        let mut response = (
             status,
             [(header::CONTENT_TYPE, "text/plain; charset=utf-8")],
             status.canonical_reason().unwrap_or("error"),
         )
-            .into_response()
+            .into_response();
+        if matches!(self, ApiError::Busy) {
+            response
+                .headers_mut()
+                .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+        }
+        response
     }
 }
 
@@ -127,11 +138,13 @@ async fn get_book(
     let want = parse_format(&format).ok_or(ApiError::NotFound)?;
     let id = parse_id(&id)?;
     let permit = Arc::new(
-        s.serving
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| ApiError::Internal(e.to_string()))?,
+        tokio::time::timeout(
+            s.timeout.min(SLOT_WAIT_TIMEOUT),
+            s.serving.clone().acquire_owned(),
+        )
+        .await
+        .map_err(|_| ApiError::Busy)?
+        .map_err(|e| ApiError::Internal(e.to_string()))?,
     );
     let out = tokio::time::timeout(
         s.timeout,
@@ -383,6 +396,25 @@ mod tests {
             call(get_router(state), "/b/5/epub", None).await.0,
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    #[tokio::test]
+    async fn saturated_download_slots_return_retryable_503() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = AppState::new(
+            Arc::new(Catalog::Ranges(ArchiveIndex::scan(dir.path()))),
+            None,
+        );
+        state.max_concurrent = 0;
+        state.timeout = Duration::from_millis(20);
+        let (status, headers, _) = tokio::time::timeout(
+            Duration::from_secs(2),
+            call(get_router(state), "/b/5/fb2", None),
+        )
+        .await
+        .expect("a saturated download must not wait indefinitely");
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(headers[header::RETRY_AFTER], "1");
     }
 
     #[tokio::test]
