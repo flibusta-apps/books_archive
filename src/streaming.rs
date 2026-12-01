@@ -6,11 +6,12 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, ReadBuf},
-    sync::OwnedSemaphorePermit,
+    sync::{mpsc, oneshot, OwnedSemaphorePermit},
 };
 
 pub struct BodyReader {
-    rx: tokio::sync::mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    rx: mpsc::Receiver<Vec<u8>>,
+    terminal_error: oneshot::Receiver<std::io::Error>,
     pending: std::io::Cursor<Vec<u8>>,
 }
 impl AsyncRead for BodyReader {
@@ -22,9 +23,11 @@ impl AsyncRead for BodyReader {
         if self.pending.position() as usize == self.pending.get_ref().len() {
             match self.rx.poll_recv(cx) {
                 Poll::Pending => return Poll::Pending,
-                Poll::Ready(None) => return Poll::Ready(Ok(())),
-                Poll::Ready(Some(Err(e))) => return Poll::Ready(Err(e)),
-                Poll::Ready(Some(Ok(chunk))) => self.pending = std::io::Cursor::new(chunk),
+                Poll::Ready(None) => {
+                    // The producer publishes any error before closing the data channel.
+                    return Poll::Ready(self.terminal_error.try_recv().map_or(Ok(()), Err));
+                }
+                Poll::Ready(Some(chunk)) => self.pending = std::io::Cursor::new(chunk),
             }
         }
         let start = self.pending.position() as usize;
@@ -39,7 +42,8 @@ pub fn idle_stream(
     permit: Arc<OwnedSemaphorePermit>,
     idle: Duration,
 ) -> tokio_util::io::ReaderStream<BodyReader> {
-    let (tx, rx) = tokio::sync::mpsc::channel(1);
+    let (tx, rx) = mpsc::channel(1);
+    let (error_tx, terminal_error) = oneshot::channel();
     tokio::spawn(async move {
         let _permit = permit;
         loop {
@@ -52,21 +56,25 @@ pub fn idle_stream(
                     return Ok(false);
                 }
                 buf.truncate(n);
-                Ok::<_, std::io::Error>(tx.send(Ok(buf)).await.is_ok())
+                Ok::<_, std::io::Error>(tx.send(buf).await.is_ok())
             };
-            tokio::select! {
+            let error = tokio::select! {
                 _ = tx.closed() => break,
                 result = tokio::time::timeout(idle, progress) => match result {
-                    Ok(Ok(true)) => {},
+                    Ok(Ok(true)) => continue,
                     Ok(Ok(false)) => break,
-                    Ok(Err(e)) => { let _ = tx.try_send(Err(e)); break; },
-                    Err(_) => { let _ = tx.try_send(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "response body idle timeout"))); break; }
+                    Ok(Err(e)) => e,
+                    Err(_) => std::io::Error::new(std::io::ErrorKind::TimedOut, "response body idle timeout"),
                 }
-            }
+            };
+            // Backpressure must not hide the error or keep the download slot busy.
+            let _ = error_tx.send(error);
+            break;
         }
     });
     tokio_util::io::ReaderStream::new(BodyReader {
         rx,
+        terminal_error,
         pending: std::io::Cursor::new(Vec::new()),
     })
 }
@@ -74,6 +82,8 @@ pub fn idle_stream(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use http_body_util::BodyExt;
+
     #[tokio::test]
     async fn unpolled_body_releases_slot_on_timeout_and_drop() {
         let slots = Arc::new(tokio::sync::Semaphore::new(1));
@@ -87,7 +97,11 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        drop(stream);
+        let error = axum::body::Body::from_stream(stream)
+            .collect()
+            .await
+            .expect_err("the body must report timeout even with a full channel");
+        assert_eq!(error.to_string(), "response body idle timeout");
         drop(permit);
         let permit = Arc::new(slots.clone().acquire_owned().await.unwrap());
         let stream = idle_stream(
